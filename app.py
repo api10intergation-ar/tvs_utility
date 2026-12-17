@@ -1315,7 +1315,6 @@
 
 #   sys.exit(app.exec())
 
-
 from datetime import datetime
 import json
 import logging
@@ -1426,6 +1425,16 @@ STATION_META = {
         "color": "#f87171",
         "unit": "unit",
     },
+}
+
+# Slave stop reason -> (error code, message). Codes server team se confirm karein.
+STOP_REASONS = {
+    "NO_BOTTLE": ("E11", "Bottle missing at start"),
+    "NO_FLOW": ("E12", "No water flow detected"),
+    "BOTTLE_REMOVED": ("E13", "Bottle removed during filling"),
+    "MASTER_STOP": ("E14", "Stopped by master"),
+    "SAFETY_TIMEOUT": ("E15", "Safety timeout on dispenser"),
+    "DONE_LOST": ("E16", "Final status not received from dispenser"),
 }
 
 ICON_URLS = {
@@ -1575,14 +1584,15 @@ def api_complete_transaction(
 
 
 def api_fail_transaction(
-    tx_uuid: str, actual_qty: float, reason: str, code: str = "E01"
+    tx_uuid: str, actual_qty: float, reason: str, code: str = "E01",
+    extra_meta: dict | None = None,
 ) -> dict | None:
   return _post_api(
       f"/v1/transactions/{tx_uuid}/fail",
       {
           "actual_qty": int(round(actual_qty)),
           "reason": reason,
-          "meta": {"code": code},
+          "meta": {"code": code, **(extra_meta or {})},
       },
   )
 
@@ -1674,7 +1684,7 @@ class FireAndForgetApiWorker(QThread):
 # ============================================================================
 class Rs485MasterThread(QThread):
   tap_received = pyqtSignal(int, str, str)        # slave_id, TX, Token
-  dispense_done = pyqtSignal(int, str, float)     # slave_id, TX, actual_qty
+  dispense_done = pyqtSignal(int, str, float, str)  # slave_id, TX, qty, reason
   dispense_busy = pyqtSignal(int, str, float)     # slave_id, TX, actual_qty
   tank_updated = pyqtSignal(int, float)           # slave_id, tank_cm
 
@@ -1808,7 +1818,10 @@ class Rs485MasterThread(QThread):
       if tx and token:
         self.tap_received.emit(sid, tx, token)
     elif status == "DONE":
-      self.dispense_done.emit(sid, tx, float(reply.get("actual_qty", 0.0)))
+      self.dispense_done.emit(
+          sid, tx, float(reply.get("actual_qty", 0.0)),
+          str(reply.get("reason", "")),
+      )
     elif status == "BUSY":
       self.dispense_busy.emit(sid, tx, float(reply.get("actual_qty", 0.0)))
     elif status == "IDLE":
@@ -2517,9 +2530,13 @@ class SmartKioskWindow(QMainWindow):
     if tx_info:
       elapsed = time.time() - tx_info["started_at"]
       if tx_info["saw_busy"] or elapsed >= 10.0:
-        self.handle_slave_done(slave_id, tx_info["tx_uuid"], tx_info["last_qty"])
+        qty = tx_info["last_qty"]
+        reason = "DONE_LOST" if qty < tx_info["requested_qty"] else ""
+        self.handle_slave_done(slave_id, tx_info["tx_uuid"], qty, reason)
 
-  def handle_slave_done(self, slave_id: int, tx_uuid: str, actual_qty: float):
+  def handle_slave_done(
+      self, slave_id: int, tx_uuid: str, actual_qty: float, reason: str = ""
+  ):
     if not tx_uuid or tx_uuid in self.completed_tx_ids:
       return
 
@@ -2539,18 +2556,32 @@ class SmartKioskWindow(QMainWindow):
     qty_int = int(round(actual_qty))
     s_log = slave_loggers.get(slave_id, app_logger)
 
-    if qty_int <= 0:
-      s_log.error("DISPENSE FAILED (0 qty) | TX=%s", tx_uuid)
+    stopped_early = reason not in ("", "TARGET_REACHED")
+    if qty_int <= 0 or stopped_early:
+      code, message = STOP_REASONS.get(
+          reason, ("E12", "Dispenser delivered 0 quantity or sensor stalled")
+      )
+      s_log.error(
+          "DISPENSE FAILED | TX=%s | Qty=%d | Reason=%s", tx_uuid, qty_int, reason
+      )
       self._spawn_api_task(
           api_fail_transaction,
           tx_uuid,
-          0,
-          "Dispenser delivered 0 quantity or sensor stalled",
-          "E12",
+          max(0, qty_int),
+          message,
+          code,
+          {
+              "stop_reason": reason or "UNKNOWN",
+              "duration_s": duration_s,
+              "slave_id": slave_id,
+          },
       )
+      if slave_id == 2:
+        self.sensor_data["charging_text"] = "Ready"
+        self.refresh_sensor_widgets()
       if slave_id in self.station_tiles:
         self.station_tiles[slave_id].set_error(
-            "Dispense Failed", "0 quantity delivered"
+            "Stopped Early" if qty_int > 0 else "Dispense Failed", message
         )
       return
 
@@ -2589,7 +2620,12 @@ class SmartKioskWindow(QMainWindow):
 
     now = time.time()
     for sid, tx_info in list(self.active_tx_by_slave.items()):
-      if tx_info and (now - tx_info["started_at"] > 65):
+      if not tx_info:
+        continue
+      limit_s = 65
+      if sid == 1:  # slave: 10s + 0.12s per ml
+        limit_s = max(65, 20 + tx_info["requested_qty"] * 0.12)
+      if now - tx_info["started_at"] > limit_s:
         tx_uuid = tx_info["tx_uuid"]
         qty_int = int(round(tx_info["last_qty"]))
         self.completed_tx_ids.add(tx_uuid)
@@ -2598,12 +2634,12 @@ class SmartKioskWindow(QMainWindow):
             api_fail_transaction,
             tx_uuid,
             qty_int,
-            "Hardware dispense timeout exceeded 65s",
+            f"Hardware dispense timeout exceeded {int(limit_s)}s",
             "E15",
         )
         if sid in self.station_tiles:
           self.station_tiles[sid].set_error(
-              "Dispense Timeout", "Exceeded 65s limit"
+              "Dispense Timeout", f"Exceeded {int(limit_s)}s limit"
           )
 
   def keyPressEvent(self, event):
