@@ -1314,7 +1314,6 @@
 #   sig_timer.timeout.connect(lambda: None)
 
 #   sys.exit(app.exec())
-
 from datetime import datetime
 import json
 import logging
@@ -1427,7 +1426,7 @@ STATION_META = {
     },
 }
 
-# Slave stop reason -> (error code, message). Codes server team se confirm karein.
+# Slave stop reason -> (error code, message)
 STOP_REASONS = {
     "NO_BOTTLE": ("E11", "Bottle missing at start"),
     "NO_FLOW": ("E12", "No water flow detected"),
@@ -1572,13 +1571,13 @@ def api_progress_transaction(
 
 
 def api_complete_transaction(
-    tx_uuid: str, actual_qty: float, duration_s: int
+    tx_uuid: str, actual_qty: float, duration_s: int, meta: dict | None = None
 ) -> dict | None:
   return _post_api(
       f"/v1/transactions/{tx_uuid}/complete",
       {
           "actual_qty": int(round(actual_qty)),
-          "meta": {"duration_s": max(1, int(duration_s))},
+          "meta": {**(meta or {}), "duration_s": max(1, int(duration_s))},
       },
   )
 
@@ -1655,14 +1654,17 @@ class AuthorizeAndStartWorker(QThread):
 class CompleteAndRefreshWorker(QThread):
   config_loaded = pyqtSignal(dict)
 
-  def __init__(self, tx_uuid: str, actual_qty: int, duration_s: int):
+  def __init__(self, tx_uuid: str, actual_qty: int, duration_s: int, meta: dict):
     super().__init__()
     self.tx_uuid = tx_uuid
     self.actual_qty = actual_qty
     self.duration_s = duration_s
+    self.meta = meta
 
   def run(self):
-    api_complete_transaction(self.tx_uuid, self.actual_qty, self.duration_s)
+    api_complete_transaction(
+        self.tx_uuid, self.actual_qty, self.duration_s, self.meta
+    )
     cfg_resp = api_get_config()
     if cfg_resp and "data" in cfg_resp:
       self.config_loaded.emit(cfg_resp["data"])
@@ -1684,8 +1686,8 @@ class FireAndForgetApiWorker(QThread):
 # ============================================================================
 class Rs485MasterThread(QThread):
   tap_received = pyqtSignal(int, str, str)        # slave_id, TX, Token
-  dispense_done = pyqtSignal(int, str, float, str)  # slave_id, TX, qty, reason
-  dispense_busy = pyqtSignal(int, str, float)     # slave_id, TX, actual_qty
+  dispense_done = pyqtSignal(int, str, float, object)  # slave_id, TX, qty, reply
+  dispense_busy = pyqtSignal(int, str, float, object)  # slave_id, TX, qty, reply
   tank_updated = pyqtSignal(int, float)           # slave_id, tank_cm
 
   def __init__(self, port: str, baud: int, de_pin: int = -1):
@@ -1818,12 +1820,9 @@ class Rs485MasterThread(QThread):
       if tx and token:
         self.tap_received.emit(sid, tx, token)
     elif status == "DONE":
-      self.dispense_done.emit(
-          sid, tx, float(reply.get("actual_qty", 0.0)),
-          str(reply.get("reason", "")),
-      )
+      self.dispense_done.emit(sid, tx, float(reply.get("actual_qty", 0.0)), reply)
     elif status == "BUSY":
-      self.dispense_busy.emit(sid, tx, float(reply.get("actual_qty", 0.0)))
+      self.dispense_busy.emit(sid, tx, float(reply.get("actual_qty", 0.0)), reply)
     elif status == "IDLE":
       self.tank_updated.emit(sid, float(reply.get("tank_cm", -1.0)))
 
@@ -2495,7 +2494,9 @@ class SmartKioskWindow(QMainWindow):
   # ==========================================================================
   #  STEP 3: INDEPENDENT PROGRESS API & TILE UPDATE PER SLAVE
   # ==========================================================================
-  def handle_slave_busy(self, slave_id: int, tx_uuid: str, actual_qty: float):
+  def handle_slave_busy(
+      self, slave_id: int, tx_uuid: str, actual_qty: float, reply: dict
+  ):
     now = time.time()
     qty_int = int(round(actual_qty))
     tx_info = self.active_tx_by_slave.get(slave_id)
@@ -2509,12 +2510,13 @@ class SmartKioskWindow(QMainWindow):
     if tx_info:
       tx_info["last_qty"] = actual_qty
       tx_info["saw_busy"] = True
+      tx_info["last_reply"] = dict(reply)
 
       if now - tx_info["last_progress_api_at"] >= 2.5:
         tx_info["last_progress_api_at"] = now
-        meta = {"slave_id": slave_id}
+        meta = {"slave_id": slave_id, **reply}
         if slave_id == 2:
-          meta["port"] = 1
+          meta.setdefault("port", 1)
         self._spawn_api_task(
             api_progress_transaction, tx_uuid, qty_int, meta
         )
@@ -2531,11 +2533,13 @@ class SmartKioskWindow(QMainWindow):
       elapsed = time.time() - tx_info["started_at"]
       if tx_info["saw_busy"] or elapsed >= 10.0:
         qty = tx_info["last_qty"]
-        reason = "DONE_LOST" if qty < tx_info["requested_qty"] else ""
-        self.handle_slave_done(slave_id, tx_info["tx_uuid"], qty, reason)
+        meta = dict(tx_info.get("last_reply") or {})
+        if qty < tx_info["requested_qty"]:
+          meta["reason"] = "DONE_LOST"
+        self.handle_slave_done(slave_id, tx_info["tx_uuid"], qty, meta)
 
   def handle_slave_done(
-      self, slave_id: int, tx_uuid: str, actual_qty: float, reason: str = ""
+      self, slave_id: int, tx_uuid: str, actual_qty: float, reply: dict | None = None
   ):
     if not tx_uuid or tx_uuid in self.completed_tx_ids:
       return
@@ -2556,6 +2560,9 @@ class SmartKioskWindow(QMainWindow):
     qty_int = int(round(actual_qty))
     s_log = slave_loggers.get(slave_id, app_logger)
 
+    meta = {"slave_id": slave_id, **(reply or {})}
+
+    reason = str(meta.get("reason", ""))
     stopped_early = reason not in ("", "TARGET_REACHED")
     if qty_int <= 0 or stopped_early:
       code, message = STOP_REASONS.get(
@@ -2591,7 +2598,7 @@ class SmartKioskWindow(QMainWindow):
         qty_int,
         duration_s,
     )
-    comp_worker = CompleteAndRefreshWorker(tx_uuid, qty_int, duration_s)
+    comp_worker = CompleteAndRefreshWorker(tx_uuid, qty_int, duration_s, meta)
     comp_worker.config_loaded.connect(self.apply_server_config)
     self._track_worker(comp_worker)
 
