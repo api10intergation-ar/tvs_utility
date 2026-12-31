@@ -1,3 +1,4 @@
+
 # from datetime import datetime
 # import json
 # import logging
@@ -108,6 +109,16 @@
 #         "color": "#f87171",
 #         "unit": "unit",
 #     },
+# }
+
+# # Slave stop reason -> (error code, message)
+# STOP_REASONS = {
+#     "NO_BOTTLE": ("E11", "Bottle missing at start"),
+#     "NO_FLOW": ("E12", "No water flow detected"),
+#     "BOTTLE_REMOVED": ("E13", "Bottle removed during filling"),
+#     "MASTER_STOP": ("E14", "Stopped by master"),
+#     "SAFETY_TIMEOUT": ("E15", "Safety timeout on dispenser"),
+#     "DONE_LOST": ("E16", "Final status not received from dispenser"),
 # }
 
 # ICON_URLS = {
@@ -245,26 +256,27 @@
 
 
 # def api_complete_transaction(
-#     tx_uuid: str, actual_qty: float, duration_s: int
+#     tx_uuid: str, actual_qty: float, duration_s: int, meta: dict | None = None
 # ) -> dict | None:
 #   return _post_api(
 #       f"/v1/transactions/{tx_uuid}/complete",
 #       {
 #           "actual_qty": int(round(actual_qty)),
-#           "meta": {"duration_s": max(1, int(duration_s))},
+#           "meta": {**(meta or {}), "duration_s": max(1, int(duration_s))},
 #       },
 #   )
 
 
 # def api_fail_transaction(
-#     tx_uuid: str, actual_qty: float, reason: str, code: str = "E01"
+#     tx_uuid: str, actual_qty: float, reason: str, code: str = "E01",
+#     extra_meta: dict | None = None,
 # ) -> dict | None:
 #   return _post_api(
 #       f"/v1/transactions/{tx_uuid}/fail",
 #       {
 #           "actual_qty": int(round(actual_qty)),
 #           "reason": reason,
-#           "meta": {"code": code},
+#           "meta": {"code": code, **(extra_meta or {})},
 #       },
 #   )
 
@@ -327,14 +339,17 @@
 # class CompleteAndRefreshWorker(QThread):
 #   config_loaded = pyqtSignal(dict)
 
-#   def __init__(self, tx_uuid: str, actual_qty: int, duration_s: int):
+#   def __init__(self, tx_uuid: str, actual_qty: int, duration_s: int, meta: dict):
 #     super().__init__()
 #     self.tx_uuid = tx_uuid
 #     self.actual_qty = actual_qty
 #     self.duration_s = duration_s
+#     self.meta = meta
 
 #   def run(self):
-#     api_complete_transaction(self.tx_uuid, self.actual_qty, self.duration_s)
+#     api_complete_transaction(
+#         self.tx_uuid, self.actual_qty, self.duration_s, self.meta
+#     )
 #     cfg_resp = api_get_config()
 #     if cfg_resp and "data" in cfg_resp:
 #       self.config_loaded.emit(cfg_resp["data"])
@@ -356,8 +371,8 @@
 # # ============================================================================
 # class Rs485MasterThread(QThread):
 #   tap_received = pyqtSignal(int, str, str)        # slave_id, TX, Token
-#   dispense_done = pyqtSignal(int, str, float)     # slave_id, TX, actual_qty
-#   dispense_busy = pyqtSignal(int, str, float)     # slave_id, TX, actual_qty
+#   dispense_done = pyqtSignal(int, str, float, object)  # slave_id, TX, qty, reply
+#   dispense_busy = pyqtSignal(int, str, float, object)  # slave_id, TX, qty, reply
 #   tank_updated = pyqtSignal(int, float)           # slave_id, tank_cm
 
 #   def __init__(self, port: str, baud: int, de_pin: int = -1):
@@ -430,14 +445,16 @@
 #     line = ""
 
 #     try:
-#       self.ser.reset_input_buffer()
+#       if self.ser.in_waiting:
+#         stale = self.ser.read(self.ser.in_waiting)
+#         s_log.warning("LATE/STRAY data before TX: %r", stale)
 #       self._set_de(True)
 #       time.sleep(0.002)
 
 #       self.ser.write(("     \n" + raw_out + "\n").encode("utf-8"))
 #       self.ser.flush()
 
-#       time.sleep(0.002)
+#       time.sleep(0.0005)
 #       self._set_de(False)
 
 #       if payload_dict.get("cmd") != "POLL":
@@ -478,6 +495,22 @@
 #       s_log.error("RS-485 I/O error on SLAVE %d: %s", target_slave_id, e)
 #     return None
 
+#   def _handle_reply(self, sid: int, reply: dict | None):
+#     if not reply or (reply.get("slave_id") != sid and reply.get("from") != sid):
+#       return
+#     status = reply.get("status", "")
+#     tx = reply.get("TX", "")
+#     if status == "TAP":
+#       token = reply.get("Token", "")
+#       if tx and token:
+#         self.tap_received.emit(sid, tx, token)
+#     elif status == "DONE":
+#       self.dispense_done.emit(sid, tx, float(reply.get("actual_qty", 0.0)), reply)
+#     elif status == "BUSY":
+#       self.dispense_busy.emit(sid, tx, float(reply.get("actual_qty", 0.0)), reply)
+#     elif status == "IDLE":
+#       self.tank_updated.emit(sid, float(reply.get("tank_cm", -1.0)))
+
 #   def run(self):
 #     if not self._init_hardware():
 #       return
@@ -488,30 +521,15 @@
 #     while self._running:
 #       while not self.cmd_queue.empty():
 #         cmd_pkt = self.cmd_queue.get_nowait()
-#         self._send_and_receive(cmd_pkt["to"], cmd_pkt)
+#         target = cmd_pkt["to"]
+#         self._handle_reply(target, self._send_and_receive(target, cmd_pkt))
 #         self.msleep(40)
 
 #       sid = slave_ids[idx]
 #       idx = (idx + 1) % len(slave_ids)
-
-#       reply = self._send_and_receive(sid, {"to": sid, "cmd": "POLL"})
-#       if reply and (reply.get("slave_id") == sid or reply.get("from") == sid):
-#         status = reply.get("status", "")
-#         if status == "TAP":
-#           tx = reply.get("TX", "")
-#           token = reply.get("Token", "")
-#           if tx and token:
-#             self.tap_received.emit(sid, tx, token)
-#         elif status == "DONE":
-#           self.dispense_done.emit(
-#               sid, reply.get("TX", ""), float(reply.get("actual_qty", 0.0))
-#           )
-#         elif status == "BUSY":
-#           self.dispense_busy.emit(
-#               sid, reply.get("TX", ""), float(reply.get("actual_qty", 0.0))
-#           )
-#         elif status == "IDLE":
-#           self.tank_updated.emit(sid, float(reply.get("tank_cm", -1.0)))
+#       self._handle_reply(
+#           sid, self._send_and_receive(sid, {"to": sid, "cmd": "POLL"})
+#       )
 
 #       self.msleep(50)
 
@@ -1161,21 +1179,29 @@
 #   # ==========================================================================
 #   #  STEP 3: INDEPENDENT PROGRESS API & TILE UPDATE PER SLAVE
 #   # ==========================================================================
-#   def handle_slave_busy(self, slave_id: int, tx_uuid: str, actual_qty: float):
+#   def handle_slave_busy(
+#       self, slave_id: int, tx_uuid: str, actual_qty: float, reply: dict
+#   ):
 #     now = time.time()
 #     qty_int = int(round(actual_qty))
 #     tx_info = self.active_tx_by_slave.get(slave_id)
-#     target_qty = tx_info["requested_qty"] if tx_info else max(1, qty_int)
+#     if not tx_info or tx_info["tx_uuid"] != tx_uuid:
+#       slave_loggers.get(slave_id, app_logger).warning(
+#           "Old/unknown BUSY ignored | TX=%s", tx_uuid
+#       )
+#       return
+#     target_qty = tx_info["requested_qty"]
 
 #     if tx_info:
 #       tx_info["last_qty"] = actual_qty
 #       tx_info["saw_busy"] = True
+#       tx_info["last_reply"] = dict(reply)
 
 #       if now - tx_info["last_progress_api_at"] >= 2.5:
 #         tx_info["last_progress_api_at"] = now
-#         meta = {"slave_id": slave_id}
+#         meta = {"slave_id": slave_id, **reply}
 #         if slave_id == 2:
-#           meta["port"] = 1
+#           meta.setdefault("port", 1)
 #         self._spawn_api_task(
 #             api_progress_transaction, tx_uuid, qty_int, meta
 #         )
@@ -1190,21 +1216,27 @@
 #     tx_info = self.active_tx_by_slave.get(slave_id)
 #     if tx_info:
 #       elapsed = time.time() - tx_info["started_at"]
-#       if tx_info["saw_busy"] or elapsed >= 4.0:
-#         tx_uuid = tx_info["tx_uuid"]
-#         final_qty = (
-#             tx_info["last_qty"]
-#             if tx_info["last_qty"] > 0
-#             else tx_info["requested_qty"]
-#         )
-#         self.handle_slave_done(slave_id, tx_uuid, final_qty)
+#       if tx_info["saw_busy"] or elapsed >= 10.0:
+#         qty = tx_info["last_qty"]
+#         meta = dict(tx_info.get("last_reply") or {})
+#         if qty < tx_info["requested_qty"]:
+#           meta["reason"] = "DONE_LOST"
+#         self.handle_slave_done(slave_id, tx_info["tx_uuid"], qty, meta)
 
-#   def handle_slave_done(self, slave_id: int, tx_uuid: str, actual_qty: float):
+#   def handle_slave_done(
+#       self, slave_id: int, tx_uuid: str, actual_qty: float, reply: dict | None = None
+#   ):
 #     if not tx_uuid or tx_uuid in self.completed_tx_ids:
+#       return
+
+#     tx_info = self.active_tx_by_slave.get(slave_id)
+#     if tx_info and tx_info["tx_uuid"] != tx_uuid:
+#       slave_loggers.get(slave_id, app_logger).warning(
+#           "Old DONE ignored | TX=%s", tx_uuid
+#       )
 #       return
 #     self.completed_tx_ids.add(tx_uuid)
 
-#     tx_info = self.active_tx_by_slave.get(slave_id)
 #     duration_s = 1
 #     if tx_info and tx_info["tx_uuid"] == tx_uuid:
 #       duration_s = max(1, int(time.time() - tx_info["started_at"]))
@@ -1213,18 +1245,35 @@
 #     qty_int = int(round(actual_qty))
 #     s_log = slave_loggers.get(slave_id, app_logger)
 
-#     if qty_int <= 0:
-#       s_log.error("DISPENSE FAILED (0 qty) | TX=%s", tx_uuid)
+#     meta = {"slave_id": slave_id, **(reply or {})}
+
+#     reason = str(meta.get("reason", ""))
+#     stopped_early = reason not in ("", "TARGET_REACHED")
+#     if qty_int <= 0 or stopped_early:
+#       code, message = STOP_REASONS.get(
+#           reason, ("E12", "Dispenser delivered 0 quantity or sensor stalled")
+#       )
+#       s_log.error(
+#           "DISPENSE FAILED | TX=%s | Qty=%d | Reason=%s", tx_uuid, qty_int, reason
+#       )
 #       self._spawn_api_task(
 #           api_fail_transaction,
 #           tx_uuid,
-#           0,
-#           "Dispenser delivered 0 quantity or sensor stalled",
-#           "E12",
+#           max(0, qty_int),
+#           message,
+#           code,
+#           {
+#               "stop_reason": reason or "UNKNOWN",
+#               "duration_s": duration_s,
+#               "slave_id": slave_id,
+#           },
 #       )
+#       if slave_id == 2:
+#         self.sensor_data["charging_text"] = "Ready"
+#         self.refresh_sensor_widgets()
 #       if slave_id in self.station_tiles:
 #         self.station_tiles[slave_id].set_error(
-#             "Dispense Failed", "0 quantity delivered"
+#             "Stopped Early" if qty_int > 0 else "Dispense Failed", message
 #         )
 #       return
 
@@ -1234,7 +1283,7 @@
 #         qty_int,
 #         duration_s,
 #     )
-#     comp_worker = CompleteAndRefreshWorker(tx_uuid, qty_int, duration_s)
+#     comp_worker = CompleteAndRefreshWorker(tx_uuid, qty_int, duration_s, meta)
 #     comp_worker.config_loaded.connect(self.apply_server_config)
 #     self._track_worker(comp_worker)
 
@@ -1263,7 +1312,12 @@
 
 #     now = time.time()
 #     for sid, tx_info in list(self.active_tx_by_slave.items()):
-#       if tx_info and (now - tx_info["started_at"] > 65):
+#       if not tx_info:
+#         continue
+#       limit_s = 65
+#       if sid == 1:  # slave: 10s + 0.12s per ml
+#         limit_s = max(65, 20 + tx_info["requested_qty"] * 0.12)
+#       if now - tx_info["started_at"] > limit_s:
 #         tx_uuid = tx_info["tx_uuid"]
 #         qty_int = int(round(tx_info["last_qty"]))
 #         self.completed_tx_ids.add(tx_uuid)
@@ -1272,12 +1326,12 @@
 #             api_fail_transaction,
 #             tx_uuid,
 #             qty_int,
-#             "Hardware dispense timeout exceeded 65s",
+#             f"Hardware dispense timeout exceeded {int(limit_s)}s",
 #             "E15",
 #         )
 #         if sid in self.station_tiles:
 #           self.station_tiles[sid].set_error(
-#               "Dispense Timeout", "Exceeded 65s limit"
+#               "Dispense Timeout", f"Exceeded {int(limit_s)}s limit"
 #           )
 
 #   def keyPressEvent(self, event):
@@ -1314,6 +1368,9 @@
 #   sig_timer.timeout.connect(lambda: None)
 
 #   sys.exit(app.exec())
+
+
+
 from datetime import datetime
 import json
 import logging
@@ -1327,15 +1384,12 @@ import urllib.error
 import urllib.request
 
 from PyQt6.QtCore import (
-    QEasingCurve,
-    QPropertyAnimation,
     Qt,
     QThread,
     QTimer,
-    pyqtProperty,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QColor, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -1399,6 +1453,12 @@ SLUG_TO_SLAVE_ID = {
 
 SLAVE_ID_TO_SLUG = {v: k for k, v in SLUG_TO_SLAVE_ID.items()}
 
+# Max tank height (cm) per slave for percentage calculation in /progress meta
+TANK_MAX_CM = {
+    1: 40.0,  # update if your water tank height differs
+    3: 20.0,  # sanitizer tank: 20 cm
+}
+
 STATION_META = {
     1: {
         "title": "DRINKING WATER",
@@ -1425,6 +1485,9 @@ STATION_META = {
         "unit": "unit",
     },
 }
+
+# Valid completion reasons from slaves
+VALID_DONE_REASONS = {"", "TARGET_REACHED", "HAND_DISPENSE_DONE", "DONE", "OK"}
 
 # Slave stop reason -> (error code, message)
 STOP_REASONS = {
@@ -1476,6 +1539,28 @@ try:
   )
 except ValueError:
   HEARTBEAT_INTERVAL_SEC = 30
+
+
+def format_tank_meta(slave_id: int, tank_cm: float | None) -> dict:
+  """Build service & tank level metadata for /progress and /complete APIs."""
+  slug = SLAVE_ID_TO_SLUG.get(slave_id, f"slave-{slave_id}")
+  meta = {"slave_id": slave_id, "service": slug}
+  if tank_cm is not None and tank_cm >= 0:
+    max_cm = TANK_MAX_CM.get(slave_id)
+    meta["tank_level_cm"] = round(float(tank_cm), 1)
+    if max_cm and max_cm > 0:
+      pct = round(min(100.0, max(0.0, (float(tank_cm) / max_cm) * 100.0)), 1)
+      meta["tank_max_cm"] = max_cm
+      meta["tank_level_pct"] = pct
+      meta["tank_status"] = (
+          f"Service: {slug} | Tank Level: {float(tank_cm):.1f} cm /"
+          f" {max_cm:g} cm ({pct:.1f}%)"
+      )
+    else:
+      meta["tank_status"] = (
+          f"Service: {slug} | Tank Level: {float(tank_cm):.1f} cm"
+      )
+  return meta
 
 
 # ============================================================================
@@ -1583,7 +1668,10 @@ def api_complete_transaction(
 
 
 def api_fail_transaction(
-    tx_uuid: str, actual_qty: float, reason: str, code: str = "E01",
+    tx_uuid: str,
+    actual_qty: float,
+    reason: str,
+    code: str = "E01",
     extra_meta: dict | None = None,
 ) -> dict | None:
   return _post_api(
@@ -1671,6 +1759,7 @@ class CompleteAndRefreshWorker(QThread):
 
 
 class FireAndForgetApiWorker(QThread):
+
   def __init__(self, fn, *args, **kwargs):
     super().__init__()
     self.fn = fn
@@ -1685,10 +1774,10 @@ class FireAndForgetApiWorker(QThread):
 #  RS-485 MASTER POLLING & COMMAND THREAD (38400 Baud + Frame Recovery)
 # ============================================================================
 class Rs485MasterThread(QThread):
-  tap_received = pyqtSignal(int, str, str)        # slave_id, TX, Token
+  tap_received = pyqtSignal(int, str, str)  # slave_id, TX, Token
   dispense_done = pyqtSignal(int, str, float, object)  # slave_id, TX, qty, reply
   dispense_busy = pyqtSignal(int, str, float, object)  # slave_id, TX, qty, reply
-  tank_updated = pyqtSignal(int, float)           # slave_id, tank_cm
+  tank_updated = pyqtSignal(int, float)  # slave_id, tank_cm
 
   def __init__(self, port: str, baud: int, de_pin: int = -1):
     super().__init__()
@@ -1719,7 +1808,8 @@ class Rs485MasterThread(QThread):
     if self.de_pin >= 0:
       if lgpio is None:
         app_logger.error(
-            "lgpio not available for RS485_DE_PIN=%d. Run: sudo apt install -y python3-lgpio",
+            "lgpio not available for RS485_DE_PIN=%d. Run: sudo apt install -y"
+            " python3-lgpio",
             self.de_pin,
         )
         return False
@@ -1751,7 +1841,9 @@ class Rs485MasterThread(QThread):
       app_logger.error("Failed to open RS-485 port %s: %s", self.port, e)
       return False
 
-  def _send_and_receive(self, target_slave_id: int, payload_dict: dict) -> dict | None:
+  def _send_and_receive(
+      self, target_slave_id: int, payload_dict: dict
+  ) -> dict | None:
     if not self.ser or not self.ser.is_open:
       return None
 
@@ -1769,7 +1861,7 @@ class Rs485MasterThread(QThread):
       self.ser.write(("     \n" + raw_out + "\n").encode("utf-8"))
       self.ser.flush()
 
-      time.sleep(0.0005)
+      time.sleep(0.001)
       self._set_de(False)
 
       if payload_dict.get("cmd") != "POLL":
@@ -1786,7 +1878,9 @@ class Rs485MasterThread(QThread):
         for marker in ('"from":', 'om":', '"slave_id":'):
           if marker in cleaned:
             idx_m = cleaned.index(marker)
-            prefix = '{"from":' if marker in ('"from":', 'om":') else "{" + marker
+            prefix = (
+                '{"from":' if marker in ('"from":', 'om":') else "{" + marker
+            )
             line = prefix + cleaned[idx_m + len(marker) :]
             break
         if line.startswith("{"):
@@ -1813,6 +1907,13 @@ class Rs485MasterThread(QThread):
   def _handle_reply(self, sid: int, reply: dict | None):
     if not reply or (reply.get("slave_id") != sid and reply.get("from") != sid):
       return
+    # Update tank level whenever slave sends tank_cm in any packet
+    if "tank_cm" in reply:
+      try:
+        self.tank_updated.emit(sid, float(reply.get("tank_cm", -1.0)))
+      except (TypeError, ValueError):
+        pass
+
     status = reply.get("status", "")
     tx = reply.get("TX", "")
     if status == "TAP":
@@ -1820,11 +1921,13 @@ class Rs485MasterThread(QThread):
       if tx and token:
         self.tap_received.emit(sid, tx, token)
     elif status == "DONE":
-      self.dispense_done.emit(sid, tx, float(reply.get("actual_qty", 0.0)), reply)
+      self.dispense_done.emit(
+          sid, tx, float(reply.get("actual_qty", 0.0)), reply
+      )
     elif status == "BUSY":
-      self.dispense_busy.emit(sid, tx, float(reply.get("actual_qty", 0.0)), reply)
-    elif status == "IDLE":
-      self.tank_updated.emit(sid, float(reply.get("tank_cm", -1.0)))
+      self.dispense_busy.emit(
+          sid, tx, float(reply.get("actual_qty", 0.0)), reply
+      )
 
   def run(self):
     if not self._init_hardware():
@@ -1862,6 +1965,7 @@ class Rs485MasterThread(QThread):
 #  HEARTBEAT & NETWORK THREADS
 # ============================================================================
 class HeartbeatThread(QThread):
+
   def __init__(self, endpoint: str, container_key: str, interval_sec: int = 30):
     super().__init__()
     self.endpoint = endpoint.rstrip("/")
@@ -1880,7 +1984,9 @@ class HeartbeatThread(QThread):
       )
       return
     url = f"{self.endpoint}/v1/heartbeat"
-    api_logger.info("Heartbeat started: url=%s interval=%ss", url, self.interval_sec)
+    api_logger.info(
+        "Heartbeat started: url=%s interval=%ss", url, self.interval_sec
+    )
     while self._running:
       try:
         req = urllib.request.Request(
@@ -2022,7 +2128,9 @@ class StationTileWidget(QFrame):
         f"font-size: 13px; font-weight: bold; color: {self.accent_color};"
     )
     self.pill_lbl = QLabel("READY")
-    self.pill_lbl.setStyleSheet(self._pill_css("#94a3b8", "rgba(148,163,184,0.15)"))
+    self.pill_lbl.setStyleSheet(
+        self._pill_css("#94a3b8", "rgba(148,163,184,0.15)")
+    )
     top_row.addWidget(self.title_lbl)
     top_row.addStretch()
     top_row.addWidget(self.pill_lbl)
@@ -2073,7 +2181,9 @@ class StationTileWidget(QFrame):
     self.reset_timer.stop()
     self.setStyleSheet(self._card_css("#1e293b", "#131b2e"))
     self.pill_lbl.setText("READY")
-    self.pill_lbl.setStyleSheet(self._pill_css("#94a3b8", "rgba(148,163,184,0.15)"))
+    self.pill_lbl.setStyleSheet(
+        self._pill_css("#94a3b8", "rgba(148,163,184,0.15)")
+    )
     self.status_lbl.setText("Tap NFC Phone / Card")
     self.detail_lbl.setText("Ready for next user")
     self.prog_bar.setValue(0)
@@ -2082,7 +2192,9 @@ class StationTileWidget(QFrame):
     self.reset_timer.stop()
     self.setStyleSheet(self._card_css("#38bdf8", "#16243d"))
     self.pill_lbl.setText("VERIFYING")
-    self.pill_lbl.setStyleSheet(self._pill_css("#38bdf8", "rgba(56,189,248,0.2)"))
+    self.pill_lbl.setStyleSheet(
+        self._pill_css("#38bdf8", "rgba(56,189,248,0.2)")
+    )
     self.status_lbl.setText("Validating NFC Token...")
     self.detail_lbl.setText(f"TX: {tx_uuid[:13]}...")
     self.prog_bar.setValue(15)
@@ -2091,7 +2203,9 @@ class StationTileWidget(QFrame):
     self.reset_timer.stop()
     self.setStyleSheet(self._card_css(self.accent_color, "#16243d"))
     self.pill_lbl.setText("STARTING")
-    self.pill_lbl.setStyleSheet(self._pill_css("#4ade80", "rgba(74,222,128,0.2)"))
+    self.pill_lbl.setStyleSheet(
+        self._pill_css("#4ade80", "rgba(74,222,128,0.2)")
+    )
     self.status_lbl.setText(f"Authorized: {requested_display}")
     self.detail_lbl.setText("Activating dispenser...")
     self.prog_bar.setValue(25)
@@ -2100,17 +2214,23 @@ class StationTileWidget(QFrame):
     self.reset_timer.stop()
     self.setStyleSheet(self._card_css(self.accent_color, "#182844"))
     self.pill_lbl.setText("IN PROGRESS")
-    self.pill_lbl.setStyleSheet(self._pill_css(self.accent_color, "rgba(56,189,248,0.2)"))
+    self.pill_lbl.setStyleSheet(
+        self._pill_css(self.accent_color, "rgba(56,189,248,0.2)")
+    )
     target_int = max(1, int(round(target_qty)))
     pct = min(98, max(10, int(round((current_qty / target_int) * 100))))
-    self.status_lbl.setText(f"Dispensing: {current_qty} / {target_int} {self.unit}")
+    self.status_lbl.setText(
+        f"Dispensing: {current_qty} / {target_int} {self.unit}"
+    )
     self.detail_lbl.setText("Please wait, do not remove item")
     self.prog_bar.setValue(pct)
 
   def set_completed(self, actual_qty: int, auto_reset_ms: int = 3500):
     self.setStyleSheet(self._card_css("#22c55e", "#122923"))
     self.pill_lbl.setText("COMPLETED")
-    self.pill_lbl.setStyleSheet(self._pill_css("#4ade80", "rgba(34,197,94,0.25)"))
+    self.pill_lbl.setStyleSheet(
+        self._pill_css("#4ade80", "rgba(34,197,94,0.25)")
+    )
     self.status_lbl.setText(f"Done! Delivered {actual_qty} {self.unit}")
     self.detail_lbl.setText("Thank you! Collect your item")
     self.prog_bar.setValue(100)
@@ -2119,7 +2239,9 @@ class StationTileWidget(QFrame):
   def set_error(self, title: str, reason: str, auto_reset_ms: int = 3500):
     self.setStyleSheet(self._card_css("#ef4444", "#2a141b"))
     self.pill_lbl.setText("FAILED")
-    self.pill_lbl.setStyleSheet(self._pill_css("#f87171", "rgba(239,68,68,0.25)"))
+    self.pill_lbl.setStyleSheet(
+        self._pill_css("#f87171", "rgba(239,68,68,0.25)")
+    )
     self.status_lbl.setText(title)
     self.detail_lbl.setText(reason[:42])
     self.prog_bar.setValue(0)
@@ -2156,6 +2278,14 @@ class SmartKioskWindow(QMainWindow):
     self.is_online = False
     self.active_workers = []
     self.completed_tx_ids = set()
+
+    # Latest tank level in cm reported by each slave
+    self.tank_cm_by_slave = {
+        1: None,
+        2: None,
+        3: None,
+        4: None,
+    }
 
     # Independent active transaction slot per Slave (1..4)
     self.active_tx_by_slave = {
@@ -2267,7 +2397,9 @@ class SmartKioskWindow(QMainWindow):
           self.sensor_data["water_text"] = "Offline"
           self.sensor_data["water_pct"] = 0
         else:
-          pct = min(100, max(0, int(round((inv / self.max_capacity["water"]) * 100))))
+          pct = min(
+              100, max(0, int(round((inv / self.max_capacity["water"]) * 100)))
+          )
           self.sensor_data["water_text"] = f"{inv} {unit}".strip()
           self.sensor_data["water_pct"] = pct
 
@@ -2285,7 +2417,10 @@ class SmartKioskWindow(QMainWindow):
           self.sensor_data["sanitizer_text"] = "Offline"
           self.sensor_data["sanitizer_pct"] = 0
         else:
-          pct = min(100, max(0, int(round((inv / self.max_capacity["sanitizer"]) * 100))))
+          pct = min(
+              100,
+              max(0, int(round((inv / self.max_capacity["sanitizer"]) * 100))),
+          )
           self.sensor_data["sanitizer_text"] = f"{inv} Left"
           self.sensor_data["sanitizer_pct"] = pct
 
@@ -2294,7 +2429,10 @@ class SmartKioskWindow(QMainWindow):
           self.sensor_data["bandage_text"] = "Offline"
           self.sensor_data["bandage_pct"] = 0
         else:
-          pct = min(100, max(0, int(round((inv / self.max_capacity["first-aid"]) * 100))))
+          pct = min(
+              100,
+              max(0, int(round((inv / self.max_capacity["first-aid"]) * 100))),
+          )
           self.sensor_data["bandage_text"] = f"{inv} Left"
           self.sensor_data["bandage_pct"] = pct
 
@@ -2304,7 +2442,8 @@ class SmartKioskWindow(QMainWindow):
     header = QHBoxLayout()
     title = QLabel("⚡ SMART UTILITY STATION")
     title.setStyleSheet(
-        "font-size: 17px; font-weight: bold; color: #38bdf8; letter-spacing: 1px;"
+        "font-size: 17px; font-weight: bold; color: #38bdf8; letter-spacing:"
+        " 1px;"
     )
 
     self.status_badge = QLabel("● CHECKING...")
@@ -2327,7 +2466,8 @@ class SmartKioskWindow(QMainWindow):
     self.close_btn.setFixedSize(14, 14)
     self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
     self.close_btn.setStyleSheet(
-        "QPushButton { background-color: #ef4444; border: none; border-radius: 7px; }"
+        "QPushButton { background-color: #ef4444; border: none; border-radius:"
+        " 7px; }"
     )
     self.close_btn.clicked.connect(self.close)
 
@@ -2405,7 +2545,9 @@ class SmartKioskWindow(QMainWindow):
     info_box.setSpacing(2)
 
     lbl_title = QLabel(title)
-    lbl_title.setStyleSheet("font-size: 10px; color: #94a3b8; font-weight: bold;")
+    lbl_title.setStyleSheet(
+        "font-size: 10px; color: #94a3b8; font-weight: bold;"
+    )
 
     lbl_val = QLabel(val_text)
     lbl_val.setStyleSheet(f"font-size: 16px; color: {color}; font-weight: bold;")
@@ -2456,11 +2598,15 @@ class SmartKioskWindow(QMainWindow):
     service = data.get("service") or {}
     slug = service.get("slug", "")
     requested_qty = float(data.get("requested_qty") or 0)
-    requested_display = data.get("requested_display") or f"{int(round(requested_qty))}"
+    requested_display = (
+        data.get("requested_display") or f"{int(round(requested_qty))}"
+    )
 
     target_slave_id = SLUG_TO_SLAVE_ID.get(slug, source_slave_id)
-    # If tapped on a different reader than the authorized service, reset source tile
-    if target_slave_id != source_slave_id and source_slave_id in self.station_tiles:
+    if (
+        target_slave_id != source_slave_id
+        and source_slave_id in self.station_tiles
+    ):
       self.station_tiles[source_slave_id].set_idle()
 
     s_log = slave_loggers.get(target_slave_id, app_logger)
@@ -2507,39 +2653,66 @@ class SmartKioskWindow(QMainWindow):
       return
     target_qty = tx_info["requested_qty"]
 
-    if tx_info:
-      tx_info["last_qty"] = actual_qty
-      tx_info["saw_busy"] = True
-      tx_info["last_reply"] = dict(reply)
+    tank_cm = reply.get("tank_cm", self.tank_cm_by_slave.get(slave_id))
+    if tank_cm is not None:
+      try:
+        self.tank_cm_by_slave[slave_id] = float(tank_cm)
+      except (TypeError, ValueError):
+        tank_cm = self.tank_cm_by_slave.get(slave_id)
 
-      if now - tx_info["last_progress_api_at"] >= 2.5:
-        tx_info["last_progress_api_at"] = now
-        meta = {"slave_id": slave_id, **reply}
-        if slave_id == 2:
-          meta.setdefault("port", 1)
-        self._spawn_api_task(
-            api_progress_transaction, tx_uuid, qty_int, meta
-        )
+    tx_info["last_qty"] = actual_qty
+    tx_info["saw_busy"] = True
+    tx_info["last_reply"] = dict(reply)
+
+    if now - tx_info["last_progress_api_at"] >= 2.5:
+      tx_info["last_progress_api_at"] = now
+      meta = {
+          **reply,
+          **format_tank_meta(slave_id, self.tank_cm_by_slave.get(slave_id)),
+      }
+      if slave_id == 2:
+        meta.setdefault("port", 1)
+      self._spawn_api_task(api_progress_transaction, tx_uuid, qty_int, meta)
 
     if slave_id in self.station_tiles:
-      self.station_tiles[slave_id].set_dispensing(qty_int, int(round(target_qty)))
+      self.station_tiles[slave_id].set_dispensing(
+          qty_int, int(round(target_qty))
+      )
 
   # ==========================================================================
   #  STEP 4 & 5: INDEPENDENT COMPLETE / FAIL + GET /v1/config REFRESH
   # ==========================================================================
   def handle_slave_idle_tick(self, slave_id: int, tank_cm: float):
+    if tank_cm >= 0:
+      self.tank_cm_by_slave[slave_id] = float(tank_cm)
+
     tx_info = self.active_tx_by_slave.get(slave_id)
-    if tx_info:
-      elapsed = time.time() - tx_info["started_at"]
-      if tx_info["saw_busy"] or elapsed >= 10.0:
-        qty = tx_info["last_qty"]
+    if not tx_info:
+      return
+
+    elapsed = time.time() - tx_info["started_at"]
+
+    # Sanitizer (3) & First-Aid (4) finish in a short pulse and may skip BUSY
+    if slave_id in (3, 4):
+      if elapsed >= 25.0 and tx_info["last_qty"] <= 0:
         meta = dict(tx_info.get("last_reply") or {})
-        if qty < tx_info["requested_qty"]:
-          meta["reason"] = "DONE_LOST"
-        self.handle_slave_done(slave_id, tx_info["tx_uuid"], qty, meta)
+        meta["reason"] = "DONE_LOST"
+        self.handle_slave_done(slave_id, tx_info["tx_uuid"], 0.0, meta)
+      return
+
+    if tx_info["saw_busy"] or elapsed >= 10.0:
+      qty = tx_info["last_qty"]
+      meta = dict(tx_info.get("last_reply") or {})
+      if qty < tx_info["requested_qty"]:
+        meta["reason"] = "DONE_LOST"
+      self.handle_slave_done(slave_id, tx_info["tx_uuid"], qty, meta)
 
   def handle_slave_done(
-      self, slave_id: int, tx_uuid: str, actual_qty: float, reply: dict | None = None
+      self,
+      slave_id: int,
+      tx_uuid: str,
+      actual_qty: float,
+      reply: dict | None = None,
   ):
     if not tx_uuid or tx_uuid in self.completed_tx_ids:
       return
@@ -2560,16 +2733,32 @@ class SmartKioskWindow(QMainWindow):
     qty_int = int(round(actual_qty))
     s_log = slave_loggers.get(slave_id, app_logger)
 
-    meta = {"slave_id": slave_id, **(reply or {})}
+    reply_dict = dict(reply or {})
+    if "tank_cm" in reply_dict:
+      try:
+        self.tank_cm_by_slave[slave_id] = float(reply_dict["tank_cm"])
+      except (TypeError, ValueError):
+        pass
 
-    reason = str(meta.get("reason", ""))
-    stopped_early = reason not in ("", "TARGET_REACHED")
-    if qty_int <= 0 or stopped_early:
+    meta = {
+        **reply_dict,
+        **format_tank_meta(slave_id, self.tank_cm_by_slave.get(slave_id)),
+    }
+
+    reason = str(meta.get("reason", "")).strip()
+    is_error_reason = reason in STOP_REASONS or (
+        reason not in VALID_DONE_REASONS and qty_int <= 0
+    )
+
+    if qty_int <= 0 or is_error_reason:
       code, message = STOP_REASONS.get(
           reason, ("E12", "Dispenser delivered 0 quantity or sensor stalled")
       )
       s_log.error(
-          "DISPENSE FAILED | TX=%s | Qty=%d | Reason=%s", tx_uuid, qty_int, reason
+          "DISPENSE FAILED | TX=%s | Qty=%d | Reason=%s",
+          tx_uuid,
+          qty_int,
+          reason,
       )
       self._spawn_api_task(
           api_fail_transaction,
@@ -2580,7 +2769,7 @@ class SmartKioskWindow(QMainWindow):
           {
               "stop_reason": reason or "UNKNOWN",
               "duration_s": duration_s,
-              "slave_id": slave_id,
+              **format_tank_meta(slave_id, self.tank_cm_by_slave.get(slave_id)),
           },
       )
       if slave_id == 2:
@@ -2593,10 +2782,11 @@ class SmartKioskWindow(QMainWindow):
       return
 
     s_log.info(
-        "COMPLETED ACK | TX=%s | ActualQty=%d | Duration=%ds",
+        "COMPLETED ACK | TX=%s | ActualQty=%d | Duration=%ds | Meta=%s",
         tx_uuid,
         qty_int,
         duration_s,
+        json.dumps(meta),
     )
     comp_worker = CompleteAndRefreshWorker(tx_uuid, qty_int, duration_s, meta)
     comp_worker.config_loaded.connect(self.apply_server_config)
@@ -2643,6 +2833,7 @@ class SmartKioskWindow(QMainWindow):
             qty_int,
             f"Hardware dispense timeout exceeded {int(limit_s)}s",
             "E15",
+            format_tank_meta(sid, self.tank_cm_by_slave.get(sid)),
         )
         if sid in self.station_tiles:
           self.station_tiles[sid].set_error(
@@ -2683,3 +2874,4 @@ if __name__ == "__main__":
   sig_timer.timeout.connect(lambda: None)
 
   sys.exit(app.exec())
+
